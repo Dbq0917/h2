@@ -7,6 +7,7 @@ An implementation of a HTTP/2 connection.
 from __future__ import annotations
 
 import base64
+from collections import deque
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, Any
 
@@ -106,6 +107,46 @@ class ConnectionInputs(Enum):
 class AllowedStreamIDs(IntEnum):
     EVEN = 0
     ODD = 1
+
+
+class OutboundFrame:
+    """
+    Bookkeeping for a single serialized item that has been appended to the
+    flat outbound data buffer.
+
+    The actual wire bytes live in :attr:`H2Connection._data_to_send`; this
+    object only records where the frame's bytes start (relative to the current
+    buffer contents) and how much of them has already been handed out via
+    :meth:`H2Connection.data_to_send`. This allows frames belonging to a
+    reset stream to be removed from the buffer without touching frames for
+    any other stream.
+
+    Items with a stream id of zero (such as the connection preamble or
+    connection-level frames) are never associated with a stream and therefore
+    never purged on a stream reset.
+    """
+
+    __slots__ = ("consumed", "flow_len", "length", "offset", "stream_id")
+
+    def __init__(
+        self,
+        stream_id: int,
+        offset: int,
+        length: int,
+        flow_len: int = 0,
+    ) -> None:
+        self.stream_id = stream_id
+        self.offset = offset
+        self.length = length
+        self.consumed = 0
+        # The flow-controlled length of this frame. Only DATA frames consume
+        # connection flow control window, so this is zero for every other
+        # frame type.
+        self.flow_len = flow_len
+
+    @property
+    def remaining(self) -> int:
+        return self.length - self.consumed
 
 
 class H2ConnectionStateMachine:
@@ -386,6 +427,13 @@ class H2Connection:
         # Data that needs to be sent.
         self._data_to_send = bytearray()
 
+        # Per-item bookkeeping for the serialized bytes in _data_to_send.
+        # Entries are kept in the same order as the bytes in the flat buffer
+        # so that frames can be attributed back to their originating stream.
+        # An entry may represent something that is not a frame, namely the
+        # HTTP/2 connection preamble, which uses a stream id of zero.
+        self._outbound_frames: deque[OutboundFrame] = deque()
+
         # Keeps track of how streams are closed.
         # Used to ensure that we don't blow up in the face of frames that were
         # in flight when a RST_STREAM was sent.
@@ -420,8 +468,68 @@ class H2Connection:
     def _prepare_for_sending(self, frames: list[Frame]) -> None:
         if not frames:
             return
-        self._data_to_send += b"".join(f.serialize() for f in frames)
         assert all(f.body_len <= self.max_outbound_frame_size for f in frames)
+        for frame in frames:
+            data = frame.serialize()
+            flow_len = (
+                frame.flow_controlled_length
+                if isinstance(frame, DataFrame)
+                else 0
+            )
+            self._outbound_frames.append(
+                OutboundFrame(
+                    stream_id=frame.stream_id,
+                    offset=len(self._data_to_send),
+                    length=len(data),
+                    flow_len=flow_len,
+                ),
+            )
+            self._data_to_send += data
+
+    def _purge_stream_outbound_frames(self, stream_id: int) -> None:
+        """
+        Remove frames queued for ``stream_id`` that have not been handed out
+        yet, and return the flow-controlled bytes they were holding back to
+        the connection window.
+
+        Frames for every other stream are left untouched and keep their
+        relative ordering. A frame whose bytes have already been partially
+        handed out cannot be removed without corrupting the wire stream, so
+        it is kept: only the front entry can ever be in that state. The
+        connection window is only refunded for frames that are removed in
+        full, which matches the bytes that have not actually been sent.
+        """
+        if not self._outbound_frames:
+            return
+
+        refund = 0
+        kept: deque[OutboundFrame] = deque()
+        new_buffer = bytearray()
+
+        for item in self._outbound_frames:
+            if item.stream_id == stream_id and item.consumed == 0:
+                refund += item.flow_len
+                continue
+
+            # Offsets in _data_to_send always describe the start of the
+            # item's remaining bytes, so a partially-consumed front entry is
+            # already positioned correctly by its offset.
+            start = item.offset
+            end = item.offset + item.remaining
+            item.offset = len(new_buffer)
+            new_buffer += self._data_to_send[start:end]
+            kept.append(item)
+
+        self._data_to_send = new_buffer
+        self._outbound_frames = kept
+
+        if refund:
+            self.outbound_flow_control_window += refund
+            self.config.logger.debug(
+                "Refunded %d flow control bytes for reset stream ID %d, "
+                "outbound window is now %d",
+                refund, stream_id, self.outbound_flow_control_window,
+            )
 
     def _open_streams(self, remainder: int) -> int:
         """
@@ -534,7 +642,23 @@ class H2Connection:
             "Send Settings frame: %s", self.local_settings,
         )
 
-        self._data_to_send += preamble + f.serialize()
+        settings_data = f.serialize()
+        self._outbound_frames.append(
+            OutboundFrame(
+                stream_id=0,
+                offset=len(self._data_to_send),
+                length=len(preamble),
+            ),
+        )
+        self._data_to_send += preamble
+        self._outbound_frames.append(
+            OutboundFrame(
+                stream_id=0,
+                offset=len(self._data_to_send),
+                length=len(settings_data),
+            ),
+        )
+        self._data_to_send += settings_data
 
     def initiate_upgrade_connection(self, settings_header: bytes | None = None) -> bytes | None:
         """
@@ -1072,6 +1196,10 @@ class H2Connection:
         self.config.logger.debug("Reset stream ID %d", stream_id)
         self.state_machine.process_input(ConnectionInputs.SEND_RST_STREAM)
         stream = self._get_stream_by_id(stream_id)
+        # Any frames for this stream that have not yet been handed to the
+        # network are now moot: drop them and give their flow-controlled
+        # bytes back to the connection window before queueing the RST_STREAM.
+        self._purge_stream_outbound_frames(stream_id)
         frames = stream.reset_stream(error_code)
         self._prepare_for_sending(frames)
 
@@ -1413,10 +1541,38 @@ class H2Connection:
         if amount is None:
             data = bytes(self._data_to_send)
             self._data_to_send = bytearray()
+            self._outbound_frames.clear()
             return data
         data = bytes(self._data_to_send[:amount])
         self._data_to_send = self._data_to_send[amount:]
+        self._track_outbound_consumption(amount)
         return data
+
+    def _track_outbound_consumption(self, amount: int) -> None:
+        """
+        Account for ``amount`` bytes having been handed out of the outbound
+        buffer, advancing the per-frame bookkeeping so that a later stream
+        reset can tell fully-buffered frames apart from partially-sent ones.
+        """
+        remaining = amount
+        while remaining and self._outbound_frames:
+            item = self._outbound_frames[0]
+            available = item.remaining
+            if remaining < available:
+                item.consumed += remaining
+                remaining = 0
+            else:
+                remaining -= available
+                self._outbound_frames.popleft()
+
+        # Rebase every surviving entry onto the trimmed buffer: entries are
+        # stored in buffer order, so offsets follow on from one another. A
+        # partially-consumed front entry keeps its ``consumed`` marker and its
+        # remaining bytes form the start of the new buffer.
+        offset = 0
+        for item in self._outbound_frames:
+            item.offset = offset
+            offset += item.remaining
 
     def clear_outbound_data_buffer(self) -> None:
         """
@@ -1429,6 +1585,7 @@ class H2Connection:
         exposing implementation details.
         """
         self._data_to_send = bytearray()
+        self._outbound_frames.clear()
 
     def _acknowledge_settings(self) -> list[Frame]:
         """
@@ -1861,6 +2018,10 @@ class H2Connection:
             stream_frames: list[Frame] = []
             stream_events: list[Event] = []
         else:
+            # The peer no longer wants anything from this stream, so frames
+            # we had queued for it must not be sent. Purge them and refund
+            # the connection flow control window they were holding.
+            self._purge_stream_outbound_frames(frame.stream_id)
             stream_frames, stream_events = stream.stream_reset(frame)
 
         return stream_frames, events + stream_events

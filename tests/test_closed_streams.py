@@ -453,6 +453,124 @@ class TestStreamsClosedByRstStream:
         assert not events
         assert c.data_to_send() == expected * 3
 
+    def test_reset_stream_purges_queued_data_and_refunds_window(
+        self, frame_factory,
+    ) -> None:
+        """
+        Resetting a stream removes its DATA frames that have not been handed
+        out yet and gives their flow-controlled bytes back to the connection
+        window, while frames for other streams are left in place and keep
+        their ordering.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        c.initiate_connection()
+
+        first_headers = frame_factory.build_headers_frame(
+            self.example_request_headers, stream_id=1,
+        )
+        second_headers = frame_factory.build_headers_frame(
+            self.example_request_headers, stream_id=3,
+        )
+        c.receive_data(first_headers.serialize())
+        c.receive_data(second_headers.serialize())
+        c.clear_outbound_data_buffer()
+
+        initial_window = c.outbound_flow_control_window
+
+        c.send_data(stream_id=1, data=b"first stream data")
+        c.send_data(stream_id=3, data=b"second stream data")
+        assert c.outbound_flow_control_window == initial_window - 35
+
+        c.reset_stream(stream_id=1, error_code=h2.errors.ErrorCodes.CANCEL)
+
+        # The 17 flow-controlled bytes of stream 1 are refunded; stream 3's
+        # 18 bytes remain accounted for until they are actually sent.
+        assert c.outbound_flow_control_window == initial_window - 18
+
+        surviving_data = frame_factory.build_data_frame(
+            data=b"second stream data", stream_id=3,
+        )
+        rst_frame = frame_factory.build_rst_stream_frame(
+            stream_id=1, error_code=h2.errors.ErrorCodes.CANCEL,
+        )
+        assert c.data_to_send() == (
+            surviving_data.serialize() + rst_frame.serialize()
+        )
+
+        # The refunded window is immediately usable by the surviving stream.
+        c.send_data(stream_id=3, data=b"more")
+        assert c.outbound_flow_control_window == initial_window - 22
+
+    def test_reset_stream_keeps_partially_sent_frame(self, frame_factory) -> None:
+        """
+        A frame whose bytes have already been partially handed out cannot be
+        pulled back from the wire, so the remaining bytes are still sent
+        followed by the RST_STREAM. The connection window is only refunded
+        for frames that were still fully buffered.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        c.initiate_connection()
+
+        headers = frame_factory.build_headers_frame(
+            self.example_request_headers, stream_id=1,
+        )
+        c.receive_data(headers.serialize())
+        c.clear_outbound_data_buffer()
+
+        initial_window = c.outbound_flow_control_window
+        c.send_data(stream_id=1, data=b"0123456789")
+        full_data_frame = frame_factory.build_data_frame(
+            data=b"0123456789", stream_id=1,
+        ).serialize()
+
+        # Hand out part of the frame header only.
+        assert c.data_to_send(5) == full_data_frame[:5]
+
+        c.reset_stream(stream_id=1)
+
+        # The partially sent frame stays charged against the window.
+        assert c.outbound_flow_control_window == initial_window - 10
+
+        rst_frame = frame_factory.build_rst_stream_frame(stream_id=1)
+        assert c.data_to_send() == (
+            full_data_frame[5:] + rst_frame.serialize()
+        )
+
+    def test_remote_reset_purges_queued_data_and_refunds_window(
+        self, frame_factory,
+    ) -> None:
+        """
+        Receiving a RST_STREAM also discards locally queued DATA frames for
+        that stream and refunds the connection flow control window they were
+        holding, so the remaining streams do not get stuck at a zero window.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        c.initiate_connection()
+
+        headers = frame_factory.build_headers_frame(
+            self.example_request_headers, stream_id=1,
+        )
+        c.receive_data(headers.serialize())
+        c.clear_outbound_data_buffer()
+
+        initial_window = c.outbound_flow_control_window
+        c.send_data(stream_id=1, data=b"queued but unsent")
+        assert c.outbound_flow_control_window == initial_window - 17
+
+        rst_frame = frame_factory.build_rst_stream_frame(
+            stream_id=1, error_code=h2.errors.ErrorCodes.CANCEL,
+        )
+        events = c.receive_data(rst_frame.serialize())
+
+        assert len(events) == 1
+        assert isinstance(events[0], h2.events.StreamReset)
+        assert c.outbound_flow_control_window == initial_window
+        # Nothing queued for the reset stream is left to send.
+        assert c.data_to_send() == b""
+
     @pytest.mark.parametrize(
         "frame",
         [
