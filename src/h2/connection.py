@@ -800,15 +800,27 @@ class H2Connection:
                 msg = f"Max outbound streams is {max_open_streams}, {value} open"
                 raise TooManyStreamsError(msg)
 
-        self.state_machine.process_input(ConnectionInputs.SEND_HEADERS)
-        stream = self._get_or_create_stream(
-            stream_id, AllowedStreamIDs(self.config.client_side),
-        )
+        stream = self.streams.get(stream_id)
+        created_stream = stream is None
+        old_connection_state = self.state_machine.state
+        old_highest_outbound_stream_id = self.highest_outbound_stream_id
 
-        frames: list[Frame] = []
-        frames.extend(stream.send_headers(
-            headers, self.encoder, end_stream,
-        ))
+        try:
+            self.state_machine.process_input(ConnectionInputs.SEND_HEADERS)
+            stream = self._get_or_create_stream(
+                stream_id, AllowedStreamIDs(self.config.client_side),
+            )
+
+            frames: list[Frame] = []
+            frames.extend(stream.send_headers(
+                headers, self.encoder, end_stream,
+            ))
+        except Exception:
+            self.state_machine.state = old_connection_state
+            if created_stream:
+                self.streams.pop(stream_id, None)
+                self.highest_outbound_stream_id = old_highest_outbound_stream_id
+            raise
 
         # We may need to send priority information.
         priority_present = (
@@ -1010,28 +1022,40 @@ class H2Connection:
             msg = "Remote peer has disabled stream push"
             raise ProtocolError(msg)
 
-        self.state_machine.process_input(ConnectionInputs.SEND_PUSH_PROMISE)
-        stream = self._get_stream_by_id(stream_id)
+        old_connection_state = self.state_machine.state
+        old_highest_outbound_stream_id = self.highest_outbound_stream_id
+        promised_stream_created = False
 
-        # We need to prevent users pushing streams in response to streams that
-        # they themselves have already pushed: see #163 and RFC 7540 § 6.6. The
-        # easiest way to do that is to assert that the stream_id is not even:
-        # this shortcut works because only servers can push and the state
-        # machine will enforce this.
-        if (stream_id % 2) == 0:
-            msg = "Cannot recursively push streams."
-            raise ProtocolError(msg)
+        try:
+            self.state_machine.process_input(ConnectionInputs.SEND_PUSH_PROMISE)
+            stream = self._get_stream_by_id(stream_id)
 
-        new_stream = self._begin_new_stream(
-            promised_stream_id, AllowedStreamIDs.EVEN,
-        )
-        self.streams[promised_stream_id] = new_stream
+            # We need to prevent users pushing streams in response to streams
+            # that they themselves have already pushed: see #163 and RFC 7540
+            # § 6.6. The easiest way to do that is to assert that the stream_id
+            # is not even: this shortcut works because only servers can push
+            # and the state machine will enforce this.
+            if (stream_id % 2) == 0:
+                msg = "Cannot recursively push streams."
+                raise ProtocolError(msg)  # noqa: TRY301
 
-        frames = stream.push_stream_in_band(
-            promised_stream_id, request_headers, self.encoder,
-        )
-        new_frames = new_stream.locally_pushed()
-        self._prepare_for_sending(frames + new_frames)
+            new_stream = self._begin_new_stream(
+                promised_stream_id, AllowedStreamIDs.EVEN,
+            )
+            self.streams[promised_stream_id] = new_stream
+            promised_stream_created = True
+
+            frames = stream.push_stream_in_band(
+                promised_stream_id, request_headers, self.encoder,
+            )
+            new_frames = new_stream.locally_pushed()
+            self._prepare_for_sending(frames + new_frames)
+        except Exception:
+            self.state_machine.state = old_connection_state
+            if promised_stream_created:
+                self.streams.pop(promised_stream_id, None)
+                self.highest_outbound_stream_id = old_highest_outbound_stream_id
+            raise
 
     def ping(self, opaque_data: bytes | str) -> None:
         """

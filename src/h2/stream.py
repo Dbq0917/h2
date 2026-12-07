@@ -7,7 +7,7 @@ An implementation of a HTTP/2 stream.
 from __future__ import annotations
 
 from enum import Enum, IntEnum
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from hpack import HeaderTuple
 from hyperframe.frame import AltSvcFrame, ContinuationFrame, DataFrame, Frame, HeadersFrame, PushPromiseFrame, RstStreamFrame, WindowUpdateFrame
@@ -93,6 +93,24 @@ class StreamClosedBy(Enum):
     RECV_RST_STREAM = 3
 
 
+class _StreamStateSnapshot(NamedTuple):
+    state: StreamState
+    client: bool | None
+    headers_sent: bool | None
+    trailers_sent: bool | None
+    headers_received: bool | None
+    trailers_received: bool | None
+    stream_closed_by: StreamClosedBy | None
+
+
+class _StreamHeaderStateSnapshot(NamedTuple):
+    state_machine: _StreamStateSnapshot
+    expected_content_length: int | None
+    actual_content_length: int
+    authority: bytes | None
+    request_method: bytes | None
+
+
 # This array is initialized once, and is indexed by the stream states above.
 # It indicates whether a stream in the given state is open. The reason we do
 # this is that we potentially check whether a stream in a given state is open
@@ -160,6 +178,32 @@ class H2StreamStateMachine:
                     raise ProtocolError(err) from err
 
             return []
+
+    def snapshot(self) -> _StreamStateSnapshot:
+        """
+        Capture the state machine fields that header processing can change.
+        """
+        return _StreamStateSnapshot(
+            state=self.state,
+            client=self.client,
+            headers_sent=self.headers_sent,
+            trailers_sent=self.trailers_sent,
+            headers_received=self.headers_received,
+            trailers_received=self.trailers_received,
+            stream_closed_by=self.stream_closed_by,
+        )
+
+    def restore(self, snapshot: _StreamStateSnapshot) -> None:
+        """
+        Restore fields captured by :meth:`snapshot`.
+        """
+        self.state = snapshot.state
+        self.client = snapshot.client
+        self.headers_sent = snapshot.headers_sent
+        self.trailers_sent = snapshot.trailers_sent
+        self.headers_received = snapshot.headers_received
+        self.trailers_received = snapshot.trailers_received
+        self.stream_closed_by = snapshot.stream_closed_by
 
     def request_sent(self, previous_state: StreamState) -> list[Event]:
         """
@@ -865,13 +909,6 @@ class H2Stream:
         """
         self.config.logger.debug("Send headers %s on %r", headers, self)
 
-        # Because encoding headers makes an irreversible change to the header
-        # compression context, we make the state transition before we encode
-        # them.
-
-        # First, check if we're a client. If we are, no problem: if we aren't,
-        # we need to scan the header block to see if this is an informational
-        # response.
         input_ = StreamInputs.SEND_HEADERS
 
         bytes_headers = utf8_encode_headers(headers)
@@ -884,29 +921,38 @@ class H2Stream:
 
             input_ = StreamInputs.SEND_INFORMATIONAL_HEADERS
 
+        snapshot = self._snapshot_header_state()
         events = self.state_machine.process_input(input_)
 
-        hf = HeadersFrame(self.stream_id)
-        hdr_validation_flags = self._build_hdr_validation_flags(events)
-        frames = self._build_headers_frames(
-            bytes_headers, encoder, hf, hdr_validation_flags,
-        )
+        try:
+            hdr_validation_flags = self._build_hdr_validation_flags(events)
+            bytes_headers = self._prepare_outbound_headers(
+                bytes_headers, hdr_validation_flags,
+            )
 
-        if end_stream:
-            # Not a bug: the END_STREAM flag is valid on the initial HEADERS
-            # frame, not the CONTINUATION frames that follow.
-            self.state_machine.process_input(StreamInputs.SEND_END_STREAM)
-            frames[0].flags.add("END_STREAM")
+            if hdr_validation_flags.is_trailer and not end_stream:
+                msg = "Trailers must have END_STREAM set."
+                raise ProtocolError(msg)
 
-        if self.state_machine.trailers_sent and not end_stream:
-            msg = "Trailers must have END_STREAM set."
-            raise ProtocolError(msg)
+            hf = HeadersFrame(self.stream_id)
+            frames = self._build_headers_frames(
+                bytes_headers, encoder, hf,
+            )
 
-        if self.state_machine.client and self._authority is None:
-            self._authority = authority_from_headers(bytes_headers)
+            if end_stream:
+                # Not a bug: the END_STREAM flag is valid on the initial HEADERS
+                # frame, not the CONTINUATION frames that follow.
+                self.state_machine.process_input(StreamInputs.SEND_END_STREAM)
+                frames[0].flags.add("END_STREAM")
 
-        # store request method for _initialize_content_length
-        self.request_method = extract_method_header(bytes_headers)
+            if self.state_machine.client and self._authority is None:
+                self._authority = authority_from_headers(bytes_headers)
+
+            # store request method for _initialize_content_length
+            self.request_method = extract_method_header(bytes_headers)
+        except Exception:
+            self._restore_header_state(snapshot)
+            raise
 
         return frames
 
@@ -924,19 +970,28 @@ class H2Stream:
         # Because encoding headers makes an irreversible change to the header
         # compression context, we make the state transition *first*.
 
+        bytes_headers = utf8_encode_headers(headers)
+
+        snapshot = self._snapshot_header_state()
         events = self.state_machine.process_input(
             StreamInputs.SEND_PUSH_PROMISE,
         )
 
-        ppf = PushPromiseFrame(self.stream_id)
-        ppf.promised_stream_id = related_stream_id
-        hdr_validation_flags = self._build_hdr_validation_flags(events)
+        try:
+            hdr_validation_flags = self._build_hdr_validation_flags(events)
+            bytes_headers = self._prepare_outbound_headers(
+                bytes_headers, hdr_validation_flags,
+            )
 
-        bytes_headers = utf8_encode_headers(headers)
+            ppf = PushPromiseFrame(self.stream_id)
+            ppf.promised_stream_id = related_stream_id
 
-        return self._build_headers_frames(
-            bytes_headers, encoder, ppf, hdr_validation_flags,
-        )
+            return self._build_headers_frames(
+                bytes_headers, encoder, ppf,
+            )
+        except Exception:
+            self._restore_header_state(snapshot)
+            raise
 
 
     def locally_pushed(self) -> list[Frame]:
@@ -1037,16 +1092,22 @@ class H2Stream:
             "Receive Push Promise on %r for remote stream %d",
             self, promised_stream_id,
         )
+        snapshot = self._snapshot_header_state()
         events = self.state_machine.process_input(
             StreamInputs.RECV_PUSH_PROMISE,
         )
         push_event = cast("PushedStreamReceived", events[0])
         push_event.pushed_stream_id = promised_stream_id
 
-        hdr_validation_flags = self._build_hdr_validation_flags(events)
-        push_event.headers = self._process_received_headers(
-            headers, hdr_validation_flags, header_encoding,
-        )
+        try:
+            hdr_validation_flags = self._build_hdr_validation_flags(events)
+            push_event.headers = self._process_received_headers(
+                headers, hdr_validation_flags, header_encoding,
+            )
+        except Exception:
+            self._restore_header_state(snapshot)
+            raise
+
         return [], events
 
     def remotely_pushed(self, pushed_headers: Iterable[Header]) -> tuple[list[Frame], list[Event]]:
@@ -1069,7 +1130,9 @@ class H2Stream:
         """
         Receive a set of headers (or trailers).
         """
-        if is_informational_response(headers):
+        raw_headers = list(headers)
+
+        if is_informational_response(raw_headers):
             if end_stream:
                 msg = "Cannot set END_STREAM on informational responses"
                 raise ProtocolError(msg)
@@ -1077,33 +1140,39 @@ class H2Stream:
         else:
             input_ = StreamInputs.RECV_HEADERS
 
+        snapshot = self._snapshot_header_state()
         events = self.state_machine.process_input(input_)
         headers_event = cast(
             "RequestReceived | ResponseReceived | TrailersReceived | InformationalResponseReceived",
             events[0],
         )
 
-        if end_stream:
-            es_events = self.state_machine.process_input(
-                StreamInputs.RECV_END_STREAM,
+        try:
+            if end_stream:
+                es_events = self.state_machine.process_input(
+                    StreamInputs.RECV_END_STREAM,
+                )
+                # We ensured it's not an information response at the beginning of the method.
+                cast(
+                    "RequestReceived | ResponseReceived | TrailersReceived",
+                    headers_event,
+                ).stream_ended = cast("StreamEnded", es_events[0])
+                events += es_events
+
+            self._initialize_content_length(raw_headers)
+
+            if isinstance(headers_event, TrailersReceived) and not end_stream:
+                msg = "Trailers must have END_STREAM set"
+                raise ProtocolError(msg)
+
+            hdr_validation_flags = self._build_hdr_validation_flags(events)
+            headers_event.headers = self._process_received_headers(
+                raw_headers, hdr_validation_flags, header_encoding,
             )
-            # We ensured it's not an information response at the beginning of the method.
-            cast(
-                "RequestReceived | ResponseReceived | TrailersReceived",
-                headers_event,
-            ).stream_ended = cast("StreamEnded", es_events[0])
-            events += es_events
+        except Exception:
+            self._restore_header_state(snapshot)
+            raise
 
-        self._initialize_content_length(headers)
-
-        if isinstance(headers_event, TrailersReceived) and not end_stream:
-            msg = "Trailers must have END_STREAM set"
-            raise ProtocolError(msg)
-
-        hdr_validation_flags = self._build_hdr_validation_flags(events)
-        headers_event.headers = self._process_received_headers(
-            headers, hdr_validation_flags, header_encoding,
-        )
         return [], events
 
     def receive_data(self, data: bytes, end_stream: bool, flow_control_len: int) -> tuple[list[Frame], list[Event]]:
@@ -1255,6 +1324,28 @@ class H2Stream:
 
         return []
 
+    def _snapshot_header_state(self) -> _StreamHeaderStateSnapshot:
+        """
+        Capture the stream state touched while processing a header block.
+        """
+        return _StreamHeaderStateSnapshot(
+            state_machine=self.state_machine.snapshot(),
+            expected_content_length=self._expected_content_length,
+            actual_content_length=self._actual_content_length,
+            authority=self._authority,
+            request_method=self.request_method,
+        )
+
+    def _restore_header_state(self, snapshot: _StreamHeaderStateSnapshot) -> None:
+        """
+        Roll a rejected header block back to its pre-processing state.
+        """
+        self.state_machine.restore(snapshot.state_machine)
+        self._expected_content_length = snapshot.expected_content_length
+        self._actual_content_length = snapshot.actual_content_length
+        self._authority = snapshot.authority
+        self.request_method = snapshot.request_method
+
     def _build_hdr_validation_flags(self, events: Any) -> HeaderValidationFlags:
         """
         Constructs a set of header validation flags for use when normalizing
@@ -1285,27 +1376,12 @@ class H2Stream:
     def _build_headers_frames(self,
                               headers: Iterable[Header],
                               encoder: Encoder,
-                              first_frame: HeadersFrame | PushPromiseFrame,
-                              hdr_validation_flags: HeaderValidationFlags) \
+                              first_frame: HeadersFrame | PushPromiseFrame) \
             -> list[HeadersFrame | ContinuationFrame | PushPromiseFrame]:
         """
-        Helper method to build headers or push promise frames.
+        Helper method to build headers or push promise frames from an already
+        normalized and validated header block.
         """
-        # We need to lowercase the header names, and to ensure that secure
-        # header fields are kept out of compression contexts.
-        if self.config.normalize_outbound_headers:
-            # also we may want to split outbound cookies to improve
-            # headers compression
-            should_split_outbound_cookies = self.config.split_outbound_cookies
-
-            headers = normalize_outbound_headers(
-                headers, hdr_validation_flags, should_split_outbound_cookies,
-            )
-        if self.config.validate_outbound_headers:
-            headers = validate_outbound_headers(
-                headers, hdr_validation_flags,
-            )
-
         encoded_headers = encoder.encode(headers)
 
         # Slice into blocks of max_outbound_frame_size. Be careful with this:
@@ -1329,6 +1405,32 @@ class H2Stream:
 
         frames[-1].flags.add("END_HEADERS")
         return frames
+
+    def _prepare_outbound_headers(self,
+                                  headers: Iterable[Header],
+                                  hdr_validation_flags: HeaderValidationFlags) -> list[Header]:
+        """
+        Normalize and validate an outbound header block without touching any
+        protocol state.
+        """
+        # We need to lowercase the header names, and to ensure that secure
+        # header fields are kept out of compression contexts.
+        if self.config.normalize_outbound_headers:
+            # also we may want to split outbound cookies to improve
+            # headers compression
+            should_split_outbound_cookies = self.config.split_outbound_cookies
+
+            headers = normalize_outbound_headers(
+                headers, hdr_validation_flags, should_split_outbound_cookies,
+            )
+        if self.config.validate_outbound_headers:
+            headers = validate_outbound_headers(
+                headers, hdr_validation_flags,
+            )
+
+        # The processing steps are generators, so force them before the caller
+        # changes any state. A rejected block must leave the stream untouched.
+        return list(headers)
 
     def _process_received_headers(self,
                                   headers: Iterable[Header],

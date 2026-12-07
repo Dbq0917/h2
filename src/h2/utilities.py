@@ -14,7 +14,7 @@ from hpack.struct import HeaderTuple, NeverIndexedHeaderTuple
 from .exceptions import FlowControlError, ProtocolError
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
     from hpack.struct import Header, HeaderWeaklyTyped
 
@@ -186,37 +186,7 @@ def validate_headers(headers: Iterable[Header], hdr_validation_flags: HeaderVali
     :param headers: The HTTP header set.
     :param hdr_validation_flags: An instance of HeaderValidationFlags.
     """
-    # This validation logic is built on a sequence of generators that are
-    # iterated over to provide the final header list. This reduces some of the
-    # overhead of doing this checking. However, it's worth noting that this
-    # checking remains somewhat expensive, and attempts should be made wherever
-    # possible to reduce the time spent doing them.
-    #
-    # For example, we avoid tuple unpacking in loops because it represents a
-    # fixed cost that we don't want to spend, instead indexing into the header
-    # tuples.
-    headers = _reject_illegal_name_characters(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_illegal_value_characters(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_empty_header_names(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_te(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_connection_header(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_pseudo_header_fields(
-        headers, hdr_validation_flags,
-    )
-    headers = _check_host_authority_header(
-        headers, hdr_validation_flags,
-    )
-    return _check_path_header(headers, hdr_validation_flags)
+    return _validate_header_block(headers, hdr_validation_flags)
 
 
 def _reject_illegal_name_characters(headers: Iterable[Header],
@@ -535,6 +505,44 @@ def _check_path_header(headers: Iterable[Header],
     return inner()
 
 
+_HeaderValidationCheck = Callable[
+    [Iterable[Header], HeaderValidationFlags],
+    Generator[Header, None, None],
+]
+
+_HEADER_VALIDATION_CHECKS: tuple[_HeaderValidationCheck, ...] = (
+    _reject_illegal_name_characters,
+    _reject_illegal_value_characters,
+    _reject_empty_header_names,
+    _reject_te,
+    _reject_connection_header,
+    _reject_pseudo_header_fields,
+    _check_host_authority_header,
+    _check_path_header,
+)
+
+_OUTBOUND_SKIPPED_VALIDATION_CHECKS = frozenset({
+    _reject_illegal_value_characters,
+})
+
+
+def _validate_header_block(headers: Iterable[Header],
+                           hdr_validation_flags: HeaderValidationFlags,
+                           skipped_checks: frozenset[_HeaderValidationCheck] = frozenset()) -> Iterable[Header]:
+    """
+    Run a header sequence through the shared validation checklist.
+
+    This is used by both the inbound and outbound header paths so that the
+    checks, and their order, cannot drift apart. The checks are generators, so
+    callers must consume the returned iterable before changing any protocol
+    state if they need to be able to roll a rejected block back.
+    """
+    for check in _HEADER_VALIDATION_CHECKS:
+        if check not in skipped_checks:
+            headers = check(headers, hdr_validation_flags)
+    return headers
+
+
 def _to_bytes(v: bytes | str) -> bytes:
     """
     Given an assumed `str` (or anything that supports `.encode()`),
@@ -598,26 +606,6 @@ def _strip_connection_headers(headers: Iterable[Header],
     for header in headers:
         if header[0] not in CONNECTION_HEADERS:
             yield header
-
-
-def _check_sent_host_authority_header(headers: Iterable[Header],
-                                      hdr_validation_flags: HeaderValidationFlags) -> Generator[Header, None, None]:
-    """
-    Raises an InvalidHeaderBlockError if we try to send a header block
-    that does not contain an :authority or a Host header, or if
-    the header block contains both fields, but their values do not match.
-    """
-    # We only expect to see :authority and Host headers on request header
-    # blocks that aren't trailers, so skip this validation if this is a
-    # response header or we're looking at trailer blocks.
-    skip_validation = (
-        hdr_validation_flags.is_response_header or
-        hdr_validation_flags.is_trailer
-    )
-    if skip_validation:
-        return (h for h in headers)
-
-    return _validate_host_authority_header(headers)
 
 
 def _combine_cookie_fields(headers: Iterable[Header], hdr_validation_flags: HeaderValidationFlags) -> Generator[Header, None, None]:
@@ -696,32 +684,18 @@ def normalize_inbound_headers(headers: Iterable[Header],
 
 
 def validate_outbound_headers(headers: Iterable[Header],
-                              hdr_validation_flags: HeaderValidationFlags) -> Generator[Header, None, None]:
+                              hdr_validation_flags: HeaderValidationFlags) -> Iterable[Header]:
     """
     Validates and normalizes a header sequence that we are about to send.
 
     :param headers: The HTTP header set.
     :param hdr_validation_flags: An instance of HeaderValidationFlags.
     """
-    headers = _reject_illegal_name_characters(
-        headers, hdr_validation_flags,
+    return _validate_header_block(
+        headers,
+        hdr_validation_flags,
+        _OUTBOUND_SKIPPED_VALIDATION_CHECKS,
     )
-    headers = _reject_empty_header_names(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_te(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_connection_header(
-        headers, hdr_validation_flags,
-    )
-    headers = _reject_pseudo_header_fields(
-        headers, hdr_validation_flags,
-    )
-    headers = _check_sent_host_authority_header(
-        headers, hdr_validation_flags,
-    )
-    return _check_path_header(headers, hdr_validation_flags)
 
 
 
